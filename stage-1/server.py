@@ -283,11 +283,16 @@ def refresh_exposures(state, at_day):
                     "closed_day": None,
                 }
                 state["exposures"].append(exposure)
+            elif vulnerable and active is not None:
+                # The episode remains open while the advisory condition holds;
+                # expose the deployment's latest vulnerable version without
+                # changing its original opened/fix-by dates.
+                active["version"] = current_version
             elif not vulnerable and active is not None:
                 active["closed_day"] = at_day
 
 
-def open_exposure(state, exposure):
+def open_exposure(exposure):
     return exposure.get("closed_day") is None
 
 
@@ -424,11 +429,11 @@ class ExposureHandler(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/deployments/([^/]+)", path.path)
         if match:
             deployment_id = match.group(1)
+            allowed(caller, "ops", "team")
             ensure_path_id(state, deployment_id=deployment_id)
             dep = state["deployments"][deployment_id]
             if caller["kind"] == "team" and caller["team_id"] != dep["team_id"]:
                 raise APIError(404, "not_found")
-            allowed(caller, "ops", "team")
             self.send_json(200, {"deployment": deployment_view(dep)})
             return
         if path.path == "/exposures":
@@ -472,12 +477,14 @@ class ExposureHandler(BaseHTTPRequestHandler):
             if not match:
                 raise APIError(404, "not_found")
             deployment_id = match.group(1)
+            allowed(caller, "scanner" if match.group(2) == "scans" else "ops")
             ensure_path_id(state, deployment_id=deployment_id)
         elif path_text.startswith("/advisories/"):
             match = re.fullmatch(r"/advisories/([^/]+)/(exploited)", path_text)
             if not match:
                 raise APIError(404, "not_found")
             advisory_id = match.group(1)
+            allowed(caller, "feed")
             ensure_path_id(state, advisory_id=advisory_id)
         body, _raw = self.read_body()
 
@@ -498,15 +505,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
             parsed = parse_plan(body)
             return self.mutate(state, caller, path_text, body, parsed["day"], lambda: create_plan(state, parsed))
         if path_text.endswith("/exploited"):
-            allowed(caller, "feed")
             parsed = parse_day_body(body)
             return self.mutate(state, caller, path_text, body, parsed, lambda: flag_exploited(state, advisory_id, parsed))
         if path_text.endswith("/scans"):
-            allowed(caller, "scanner")
             parsed = parse_scan(body)
             return self.mutate(state, caller, path_text, body, parsed["day"], lambda: record_scan(state, deployment_id, parsed))
         if path_text.endswith("/changes"):
-            allowed(caller, "ops")
             parsed = parse_change(body)
             return self.mutate(state, caller, path_text, body, parsed["day"], lambda: change_deployment(state, deployment_id, parsed))
         raise APIError(404, "not_found")
@@ -679,6 +683,8 @@ def _outside_all_ranges(ver, advisory_ranges):
 
 def _plan_payload(state, parsed):
     at_day = parsed["day"]
+    if parsed["slots"] == 0:
+        return {"day": at_day, "slots": 0, "upgrades": []}
     candidates = []
     for exposure in state["exposures"]:
         if not open_exposure(exposure):
@@ -811,7 +817,80 @@ def verify_import(body):
     required = set(empty_state())
     if set(state) != required or not isinstance(state.get("highest_day"), int) or state["highest_day"] < 0:
         fail_validation("invalid import")
+    validate_state(state)
     return state
+
+
+def validate_state(state):
+    """Validate persisted state before an import can replace live state."""
+    if not all(isinstance(state[key], (dict, list)) for key in ("teams", "deployments", "tokens", "taken_tokens", "identities", "releases", "advisories", "exposures", "plans", "idempotency")):
+        fail_validation("invalid import")
+    for team_id, team in state["teams"].items():
+        if not isinstance(team_id, str) or not isinstance(team, dict) or team.get("team_id") != team_id:
+            fail_validation("invalid import")
+    for dep_id, dep in state["deployments"].items():
+        if not isinstance(dep, dict) or dep.get("deployment_id") != dep_id:
+            fail_validation("invalid import")
+        ident(dep_id, "deployment_id")
+        if dep.get("team_id") not in state["teams"]:
+            fail_validation("invalid import")
+        integer(dep.get("criticality"), "criticality", 1, 5)
+        windows(dep.get("windows"))
+        packages(dep.get("packages", []))
+        if dep.get("last_scan_day") is not None:
+            day(dep["last_scan_day"])
+        if not isinstance(dep.get("changes", []), list):
+            fail_validation("invalid import")
+        for change in dep.get("changes", []):
+            require_obj(change, {"day", "criticality", "windows"}, ("day",))
+            day(change["day"])
+            if "criticality" in change:
+                integer(change["criticality"], "criticality", 1, 5)
+            if "windows" in change:
+                windows(change["windows"])
+    for token_value, caller in state["tokens"].items():
+        token(token_value)
+        if not isinstance(caller, dict) or caller.get("kind") not in ("feed", "scanner", "ops", "team"):
+            fail_validation("invalid import")
+        if caller["kind"] == "team" and caller.get("team_id") not in state["teams"]:
+            fail_validation("invalid import")
+    for package, versions in state["releases"].items():
+        package_name(package)
+        if not isinstance(versions, dict):
+            fail_validation("invalid import")
+        for release_version, release_day in versions.items():
+            version(release_version)
+            day(release_day)
+    for advisory_id, advisory in state["advisories"].items():
+        if not isinstance(advisory, dict) or advisory.get("advisory_id") != advisory_id:
+            fail_validation("invalid import")
+        ident(advisory_id, "advisory_id")
+        package_name(advisory.get("package"))
+        ranges(advisory.get("ranges"))
+        integer(advisory.get("severity"), "severity", 0, 100)
+        integer(advisory.get("likelihood"), "likelihood", 0, 1000)
+        day(advisory.get("published_day"))
+        if advisory.get("exploited_day") is not None:
+            day(advisory["exploited_day"])
+    for exposure in state["exposures"]:
+        require_obj(exposure, {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "closed_day"}, ("deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "closed_day"))
+        if exposure["deployment_id"] not in state["deployments"] or exposure["advisory_id"] not in state["advisories"]:
+            fail_validation("invalid import")
+        package_name(exposure["package"]); version(exposure["version"]); day(exposure["opened_day"]); day(exposure["fix_by"])
+        if exposure["closed_day"] is not None:
+            day(exposure["closed_day"])
+    for plan_day, plan in state["plans"].items():
+        if not str(plan_day).isdigit() or not isinstance(plan, dict):
+            fail_validation("invalid import")
+        day(plan.get("day")); integer(plan.get("slots"), "slots", 0, 1000)
+        if not isinstance(plan.get("upgrades"), list):
+            fail_validation("invalid import")
+    for identity, records in state["idempotency"].items():
+        if not isinstance(identity, str) or not isinstance(records, dict):
+            fail_validation("invalid import")
+        for key_value, record in records.items():
+            if not KEY_RE.fullmatch(key_value) or not isinstance(record, dict) or not isinstance(record.get("fingerprint"), str) or not isinstance(record.get("status"), int) or "body" not in record:
+                fail_validation("invalid import")
 
 
 def export_document(state):
