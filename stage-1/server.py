@@ -395,7 +395,7 @@ class ExposureHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "-1"))
         except ValueError:
             fail_validation("invalid body")
-        if length < 0 or length > 10_000_000:
+        if length < 0:
             fail_validation("invalid body")
         raw = self.rfile.read(length)
         try:

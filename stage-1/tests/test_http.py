@@ -194,6 +194,27 @@ class ExposureHTTP(unittest.TestCase):
         status, _, _ = self.request("POST", "/releases", body, "feed-token", "restart-key")
         self.assertEqual(status, 201)
 
+    @unittest.skipUnless(os.environ.get("EXPOSURE_MAX_VOLUME") == "1", "opt-in maximum-volume probe")
+    def test_maximum_volume_export_import_round_trip(self):
+        """Load the documented 300x600 exposure volume and round-trip its export."""
+        teams = [{"team_id": "t%02d" % index, "token": "team-token-%02d" % index} for index in range(20)]
+        deployments = [{"deployment_id": "d%03d" % index, "team_id": "t%02d" % (index % 20), "criticality": 3, "windows": [0]} for index in range(300)]
+        status, _, _ = self.request("POST", "/_test/reset", {"teams": teams, "deployments": deployments, "feed_token": "feed-max", "scanner_token": "scanner-max", "ops_token": "ops-max"})
+        self.assertEqual(status, 204)
+        self.assertEqual(self.request("POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 0}, "feed-max", "max-release")[0], 201)
+        for index in range(600):
+            advisory = {"advisory_id": "A%03d" % index, "package": "libz", "ranges": [{"introduced": "1.0.0", "fixed": None}], "severity": 75, "likelihood": 100, "day": 0}
+            self.assertEqual(self.request("POST", "/advisories", advisory, "feed-max", "max-advisory-%03d" % index)[0], 201)
+        for index in range(300):
+            scan = {"day": 0, "packages": [{"package": "libz", "version": "1.0.0"}]}
+            self.assertEqual(self.request("POST", "/deployments/d%03d/scans" % index, scan, "scanner-max", "max-scan-%03d" % index)[0], 200)
+        status, exported, _ = self.request("GET", "/_test/export")
+        self.assertEqual(status, 200)
+        self.assertGreater(len(json.dumps(exported, separators=(",", ":"))), 10_000_000)
+        status, _, _ = self.request("POST", "/_test/reset", {"teams": [], "deployments": [], "feed_token": "f2", "scanner_token": "s2", "ops_token": "o2"})
+        self.assertEqual(status, 204)
+        self.assertEqual(self.request("POST", "/_test/import", exported)[0], 204)
+
     def test_numeric_versions_and_auth_order(self):
         invalid = self.request("POST", "/releases", {"package": "libz", "version": "01.0.0", "day": 0}, "feed-token", "bad")
         self.assertEqual(invalid[0], 422)
