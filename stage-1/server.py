@@ -463,8 +463,81 @@ class ExposureHandler(BaseHTTPRequestHandler):
         raise APIError(404, "not_found")
 
     def route_post(self, state, path):
-        # Implemented by subsequent units.
+        caller = self.auth(state)
+        path_text = path.path
+        deployment_id = None
+        advisory_id = None
+        if path_text.startswith("/deployments/"):
+            match = re.fullmatch(r"/deployments/([^/]+)/(scans|changes)", path_text)
+            if not match:
+                raise APIError(404, "not_found")
+            deployment_id = match.group(1)
+            ensure_path_id(state, deployment_id=deployment_id)
+        elif path_text.startswith("/advisories/"):
+            match = re.fullmatch(r"/advisories/([^/]+)/(exploited)", path_text)
+            if not match:
+                raise APIError(404, "not_found")
+            advisory_id = match.group(1)
+            ensure_path_id(state, advisory_id=advisory_id)
+        body, _raw = self.read_body()
+
+        if path_text == "/tokens":
+            allowed(caller, "ops")
+            parsed = parse_token_request(body)
+            return self.mutate(state, caller, path_text, body, parsed["day"], lambda: rotate_token(state, parsed))
+        if path_text == "/releases":
+            allowed(caller, "feed")
+            parsed = parse_release(body)
+            return self.mutate(state, caller, path_text, body, parsed["day"], lambda: publish_release(state, parsed))
+        if path_text == "/advisories":
+            allowed(caller, "feed")
+            parsed = parse_advisory(body)
+            return self.mutate(state, caller, path_text, body, parsed["day"], lambda: publish_advisory(state, parsed))
+        if path_text == "/plans":
+            allowed(caller, "ops")
+            parsed = parse_plan(body)
+            return self.mutate(state, caller, path_text, body, parsed["day"], lambda: create_plan(state, parsed))
+        if path_text.endswith("/exploited"):
+            allowed(caller, "feed")
+            parsed = parse_day_body(body)
+            return self.mutate(state, caller, path_text, body, parsed, lambda: flag_exploited(state, advisory_id, parsed))
+        if path_text.endswith("/scans"):
+            allowed(caller, "scanner")
+            parsed = parse_scan(body)
+            return self.mutate(state, caller, path_text, body, parsed["day"], lambda: record_scan(state, deployment_id, parsed))
+        if path_text.endswith("/changes"):
+            allowed(caller, "ops")
+            parsed = parse_change(body)
+            return self.mutate(state, caller, path_text, body, parsed["day"], lambda: change_deployment(state, deployment_id, parsed))
         raise APIError(404, "not_found")
+
+    def mutate(self, state, caller, path_text, body, request_day, operation):
+        key_value = self.headers.get("Idempotency-Key")
+        if key_value is None or not KEY_RE.fullmatch(key_value):
+            fail_validation("invalid idempotency key")
+        identity = caller_id(caller)
+        records = state["idempotency"].setdefault(identity, {})
+        fingerprint = canonical({"path": path_text, "body": body}).decode("utf-8")
+        previous = records.get(key_value)
+        if previous is not None:
+            if previous["fingerprint"] != fingerprint:
+                raise APIError(409, "idempotency_key_reuse")
+            self.send_json(previous["status"], previous["body"])
+            return
+        try:
+            if state["highest_day"] > request_day:
+                raise APIError(409, "stale_time")
+            status, response = operation()
+            if status in (200, 201):
+                state["highest_day"] = max(state["highest_day"], request_day)
+            records[key_value] = {"fingerprint": fingerprint, "status": status, "body": response}
+            STORE.save(state)
+            self.send_json(status, response)
+        except APIError as error:
+            response = json_error(error)
+            records[key_value] = {"fingerprint": fingerprint, "status": error.status, "body": response}
+            STORE.save(state)
+            self.send_json(error.status, response)
 
 
 def validate_reset(body):
@@ -477,10 +550,14 @@ def validate_reset(body):
         fail_validation("tokens must be unique")
     if not isinstance(body["teams"], list):
         fail_validation("invalid teams")
+    team_tokens = set()
     for item in body["teams"]:
         require_obj(item, {"team_id", "token"}, ("team_id", "token"))
         team_id = ident(item["team_id"], "team_id")
         team_token = token(item["token"])
+        if team_token in team_tokens or team_token in {feed_token, scanner_token, ops_token}:
+            fail_validation("tokens must be unique")
+        team_tokens.add(team_token)
         if team_id in state["teams"]:
             fail_validation("duplicate team")
         state["teams"][team_id] = {"team_id": team_id}
@@ -499,6 +576,225 @@ def validate_reset(body):
         state["tokens"][value] = caller
         state["taken_tokens"][value] = True
     return state
+
+
+def parse_day_body(body):
+    require_obj(body, {"day"}, ("day",))
+    return day(body["day"])
+
+
+def parse_release(body):
+    require_obj(body, {"package", "version", "day"}, ("package", "version", "day"))
+    return {"package": package_name(body["package"]), "version": version(body["version"]), "day": day(body["day"])}
+
+
+def parse_advisory(body):
+    require_obj(body, {"advisory_id", "package", "ranges", "severity", "likelihood", "day"}, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    return {"advisory_id": ident(body["advisory_id"], "advisory_id"), "package": package_name(body["package"]), "ranges": ranges(body["ranges"]), "severity": integer(body["severity"], "severity", 0, 100), "likelihood": integer(body["likelihood"], "likelihood", 0, 1000), "day": day(body["day"])}
+
+
+def parse_scan(body):
+    require_obj(body, {"day", "packages"}, ("day", "packages"))
+    return {"day": day(body["day"]), "packages": packages(body["packages"])}
+
+
+def parse_change(body):
+    require_obj(body, {"day", "criticality", "windows"}, ("day",))
+    if "criticality" not in body and "windows" not in body:
+        fail_validation("change needs a field")
+    result = {"day": day(body["day"])}
+    if "criticality" in body:
+        result["criticality"] = integer(body["criticality"], "criticality", 1, 5)
+    if "windows" in body:
+        result["windows"] = windows(body["windows"])
+    return result
+
+
+def parse_plan(body):
+    require_obj(body, {"day", "slots"}, ("day", "slots"))
+    return {"day": day(body["day"]), "slots": integer(body["slots"], "slots", 0, 1000)}
+
+
+def parse_token_request(body):
+    # The canonical form is role/token/day/team_id for a team.  The feed and
+    # scanner aliases are accepted because the brief names those caller forms.
+    require_obj(body, {"role", "token", "day", "team_id", "feed", "scanner"}, ("day",))
+    present = [key for key in ("role", "feed", "scanner") if key in body]
+    if len(present) != 1:
+        fail_validation("exactly one token role is required")
+    role_key = present[0]
+    if role_key == "role":
+        role = string(body["role"], "role")
+        if role not in ("feed", "scanner", "team"):
+            fail_validation("invalid role")
+        new_token = token(body.get("token"))
+    else:
+        role = role_key
+        new_token = token(body[role_key])
+        if "token" in body:
+            fail_validation("unknown token field")
+    team_id = body.get("team_id")
+    if role == "team":
+        if team_id is None:
+            fail_validation("missing team_id")
+        team_id = ident(team_id, "team_id")
+    elif team_id is not None:
+        team_id = ident(team_id, "team_id")
+    return {"role": role, "token": new_token, "team_id": team_id, "day": day(body["day"])}
+
+
+def _token_response(parsed):
+    return {"token": {"team_id": parsed["team_id"], "day": parsed["day"]}}
+
+
+def _caller_for_role(parsed):
+    if parsed["role"] == "team":
+        return {"kind": "team", "team_id": parsed["team_id"]}
+    return {"kind": parsed["role"]}
+
+
+def _record_for_exposure(state, dep_id, advisory_id):
+    for item in reversed(state["exposures"]):
+        if item["deployment_id"] == dep_id and item["advisory_id"] == advisory_id and item.get("closed_day") is None:
+            return item
+    return None
+
+
+def _release_versions(state, package):
+    return sorted(state["releases"].get(package, {}), key=version_tuple)
+
+
+def _weight(state, exposure, at_day):
+    advisory = state["advisories"][exposure["advisory_id"]]
+    dep = state["deployments"][exposure["deployment_id"]]
+    criticality, _ = deployment_effective(dep, at_day)
+    exploited = advisory["exploited_day"] is not None and advisory["exploited_day"] <= at_day
+    overdue = at_day > exposure["fix_by"]
+    return criticality * advisory["severity"] * (10 if exploited else 1) * (5 if overdue else 1)
+
+
+def _outside_all_ranges(ver, advisory_ranges):
+    return not in_ranges(ver, advisory_ranges)
+
+
+def _plan_payload(state, parsed):
+    at_day = parsed["day"]
+    candidates = []
+    for exposure in state["exposures"]:
+        if not open_exposure(exposure):
+            continue
+        dep = state["deployments"][exposure["deployment_id"]]
+        _, dep_windows = deployment_effective(dep, at_day)
+        if at_day % 7 not in dep_windows:
+            continue
+        advisory = state["advisories"][exposure["advisory_id"]]
+        versions = [v for v in _release_versions(state, exposure["package"]) if version_tuple(v) > version_tuple(exposure["version"]) and _outside_all_ranges(v, advisory["ranges"])]
+        if not versions:
+            continue
+        candidates.append((-_weight(state, exposure, at_day), exposure["deployment_id"], exposure["advisory_id"], versions[0]))
+    candidates.sort()
+    upgrades = []
+    used = set()
+    for _weight_value, dep_id, advisory_id, selected in candidates:
+        package = state["advisories"][advisory_id]["package"]
+        if (dep_id, package) in used:
+            continue
+        used.add((dep_id, package))
+        upgrades.append({"deployment_id": dep_id, "package": package, "version": selected})
+        if len(upgrades) >= parsed["slots"]:
+            break
+    return {"day": at_day, "slots": parsed["slots"], "upgrades": upgrades}
+
+
+def _mutating_result(status, value):
+    return status, value
+
+
+def _publish_release(state, parsed):
+    versions = state["releases"].setdefault(parsed["package"], {})
+    if parsed["version"] in versions:
+        raise APIError(409, "already_released")
+    versions[parsed["version"]] = parsed["day"]
+    value = {"release": {"package": parsed["package"], "version": parsed["version"], "day": parsed["day"]}}
+    return _mutating_result(201, value)
+
+
+def _publish_advisory(state, parsed):
+    advisory_id = parsed["advisory_id"]
+    if advisory_id in state["advisories"]:
+        raise APIError(409, "already_exists")
+    value = {"advisory_id": advisory_id, "package": parsed["package"], "ranges": parsed["ranges"], "severity": parsed["severity"], "likelihood": parsed["likelihood"], "published_day": parsed["day"], "exploited_day": None}
+    state["advisories"][advisory_id] = value
+    refresh_exposures(state, parsed["day"])
+    return _mutating_result(201, {"advisory": value})
+
+
+def _flag_exploited(state, advisory_id, at_day):
+    advisory = state["advisories"][advisory_id]
+    if advisory["exploited_day"] is not None:
+        raise APIError(409, "already_exploited")
+    advisory["exploited_day"] = at_day
+    return _mutating_result(200, {"advisory": advisory})
+
+
+def _record_scan(state, deployment_id, parsed):
+    for item in parsed["packages"]:
+        if item["package"] not in state["releases"] or item["version"] not in state["releases"][item["package"]]:
+            raise APIError(409, "unknown_release")
+    dep = state["deployments"][deployment_id]
+    dep["packages"] = parsed["packages"]
+    dep["last_scan_day"] = parsed["day"]
+    refresh_exposures(state, parsed["day"])
+    return _mutating_result(200, {"deployment": deployment_view(dep)})
+
+
+def _change_deployment(state, deployment_id, parsed):
+    dep = state["deployments"][deployment_id]
+    change = {"day": parsed["day"]}
+    if "criticality" in parsed:
+        change["criticality"] = parsed["criticality"]
+        dep["criticality"] = parsed["criticality"]
+    if "windows" in parsed:
+        change["windows"] = parsed["windows"]
+        dep["windows"] = parsed["windows"]
+    dep.setdefault("changes", []).append(change)
+    return _mutating_result(200, {"deployment": deployment_view(dep)})
+
+
+def _create_plan(state, parsed):
+    key = str(parsed["day"])
+    if key in state["plans"]:
+        raise APIError(409, "already_planned")
+    plan = _plan_payload(state, parsed)
+    state["plans"][key] = plan
+    return _mutating_result(201, {"plan": plan})
+
+
+def _rotate_token(state, parsed):
+    team_id = parsed["team_id"]
+    if team_id is not None and team_id not in state["teams"]:
+        raise APIError(404, "not_found")
+    if parsed["token"] in state["taken_tokens"]:
+        raise APIError(409, "token_taken")
+    role_caller = _caller_for_role(parsed)
+    identity = caller_id(role_caller)
+    old_tokens = [value for value, caller in state["tokens"].items() if caller_id(caller) == identity]
+    for old in old_tokens:
+        del state["tokens"][old]
+        state["taken_tokens"][old] = True
+    state["tokens"][parsed["token"]] = role_caller
+    state["taken_tokens"][parsed["token"]] = True
+    return _mutating_result(200, _token_response(parsed))
+
+
+# Keep endpoint callbacks as short, independently testable functions.
+publish_release = _publish_release
+publish_advisory = _publish_advisory
+flag_exploited = _flag_exploited
+record_scan = _record_scan
+change_deployment = _change_deployment
+create_plan = _create_plan
+rotate_token = _rotate_token
 
 
 def verify_import(body):
