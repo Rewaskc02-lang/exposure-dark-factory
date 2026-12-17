@@ -1,0 +1,15 @@
+{
+  "workspace": "/Users/apple/Documents/Codex/2026-12-12/go-through-my-unstoppable-account-and/outputs/Hackathon/Dark Factory Hackathon/.local/exposure-dec17",
+  "sessions": 5,
+  "models": {
+    "gpt-5.6-luna": {
+      "input": 714664,
+      "cache_write": 0,
+      "cache_read": 27510837,
+      "output": 173006,
+      "first": "2026-12-17T10:08:45.708Z",
+      "last": "2026-12-17T10:50:14.835Z",
+      "sessions": 5
+    }
+  }
+}
