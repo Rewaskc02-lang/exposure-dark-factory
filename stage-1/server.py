@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +17,36 @@ from urllib.parse import parse_qs, urlsplit
 
 PORT = int(os.environ.get("PORT", "8000"))
 DB_PATH = os.environ.get("EXPOSURE_DB", os.environ.get("DB_PATH", "exposure.sqlite3"))
-SIGNING_KEY = b"exposure-stage-1-verification-key-v1"
+KEY_FILE = os.environ.get("EXPOSURE_SIGNING_KEY_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".signing-key"))
+
+
+def load_signing_key():
+    """Load build/service-held signing material, never from the export itself."""
+    try:
+        with open(KEY_FILE, "rb") as handle:
+            value = handle.read()
+        if len(value) >= 32:
+            return value
+    except FileNotFoundError:
+        pass
+    value = secrets.token_bytes(32)
+    parent = os.path.dirname(KEY_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        descriptor = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(value)
+        return value
+    except FileExistsError:
+        with open(KEY_FILE, "rb") as handle:
+            value = handle.read()
+        if len(value) < 32:
+            raise RuntimeError("signing key is invalid")
+        return value
+
+
+SIGNING_KEY = load_signing_key()
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
@@ -175,6 +205,7 @@ def empty_state():
         "deployments": {},
         "tokens": {},
         "taken_tokens": {},
+        "token_history": {},
         "identities": {},
         "releases": {},
         "advisories": {},
@@ -237,6 +268,17 @@ def allowed(caller, *kinds):
 
 def caller_id(caller):
     return caller["kind"] if caller["kind"] != "team" else "team:" + caller["team_id"]
+
+
+def identity_record(caller):
+    record = {"kind": caller["kind"]}
+    if caller["kind"] == "team":
+        record["team_id"] = caller["team_id"]
+    return record
+
+
+def register_identity(state, caller):
+    state["identities"][caller_id(caller)] = identity_record(caller)
 
 
 def ensure_path_id(state, deployment_id=None, advisory_id=None):
@@ -565,8 +607,11 @@ def validate_reset(body):
         if team_id in state["teams"]:
             fail_validation("duplicate team")
         state["teams"][team_id] = {"team_id": team_id}
-        state["tokens"][team_token] = {"kind": "team", "team_id": team_id}
+        caller = {"kind": "team", "team_id": team_id}
+        state["tokens"][team_token] = caller
         state["taken_tokens"][team_token] = True
+        state["token_history"][team_token] = caller_id(caller)
+        register_identity(state, caller)
     if not isinstance(body["deployments"], list):
         fail_validation("invalid deployments")
     for item in body["deployments"]:
@@ -579,6 +624,8 @@ def validate_reset(body):
     for value, caller in ((feed_token, {"kind": "feed"}), (scanner_token, {"kind": "scanner"}), (ops_token, {"kind": "ops"})):
         state["tokens"][value] = caller
         state["taken_tokens"][value] = True
+        state["token_history"][value] = caller_id(caller)
+        register_identity(state, caller)
     return state
 
 
@@ -784,12 +831,14 @@ def _rotate_token(state, parsed):
         raise APIError(409, "token_taken")
     role_caller = _caller_for_role(parsed)
     identity = caller_id(role_caller)
+    register_identity(state, role_caller)
     old_tokens = [value for value, caller in state["tokens"].items() if caller_id(caller) == identity]
     for old in old_tokens:
         del state["tokens"][old]
         state["taken_tokens"][old] = True
     state["tokens"][parsed["token"]] = role_caller
     state["taken_tokens"][parsed["token"]] = True
+    state["token_history"][parsed["token"]] = identity
     return _mutating_result(200, _token_response(parsed))
 
 
@@ -823,7 +872,7 @@ def verify_import(body):
 
 def validate_state(state):
     """Validate persisted state before an import can replace live state."""
-    if not all(isinstance(state[key], (dict, list)) for key in ("teams", "deployments", "tokens", "taken_tokens", "identities", "releases", "advisories", "exposures", "plans", "idempotency")):
+    if not all(isinstance(state[key], (dict, list)) for key in ("teams", "deployments", "tokens", "taken_tokens", "token_history", "identities", "releases", "advisories", "exposures", "plans", "idempotency")):
         fail_validation("invalid import")
     for team_id, team in state["teams"].items():
         if not isinstance(team_id, str) or not isinstance(team, dict) or team.get("team_id") != team_id:
@@ -848,12 +897,37 @@ def validate_state(state):
                 integer(change["criticality"], "criticality", 1, 5)
             if "windows" in change:
                 windows(change["windows"])
+    expected_identities = {"feed": {"kind": "feed"}, "scanner": {"kind": "scanner"}, "ops": {"kind": "ops"}}
+    for team_id in state["teams"]:
+        expected_identities["team:" + team_id] = {"kind": "team", "team_id": team_id}
+    if set(state["identities"]) != set(expected_identities):
+        fail_validation("invalid import")
+    for identity, record in state["identities"].items():
+        if record != expected_identities[identity]:
+            fail_validation("invalid import")
+    if not all(isinstance(value, bool) and value for value in state["taken_tokens"].values()):
+        fail_validation("invalid import")
+    if set(state["token_history"]) != set(state["taken_tokens"]):
+        fail_validation("invalid import")
+    for token_value, identity in state["token_history"].items():
+        token(token_value)
+        if identity not in state["identities"]:
+            fail_validation("invalid import")
+    active_identities = {}
     for token_value, caller in state["tokens"].items():
         token(token_value)
+        if token_value not in state["taken_tokens"] or token_value not in state["token_history"]:
+            fail_validation("invalid import")
         if not isinstance(caller, dict) or caller.get("kind") not in ("feed", "scanner", "ops", "team"):
             fail_validation("invalid import")
         if caller["kind"] == "team" and caller.get("team_id") not in state["teams"]:
             fail_validation("invalid import")
+        identity = caller_id(caller)
+        if identity not in state["identities"] or state["token_history"][token_value] != identity:
+            fail_validation("invalid import")
+        if identity in active_identities:
+            fail_validation("invalid import")
+        active_identities[identity] = token_value
     for package, versions in state["releases"].items():
         package_name(package)
         if not isinstance(versions, dict):
@@ -872,24 +946,63 @@ def validate_state(state):
         day(advisory.get("published_day"))
         if advisory.get("exploited_day") is not None:
             day(advisory["exploited_day"])
+    open_pairs = set()
+    previous_by_pair = {}
     for exposure in state["exposures"]:
         require_obj(exposure, {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "closed_day"}, ("deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "closed_day"))
         if exposure["deployment_id"] not in state["deployments"] or exposure["advisory_id"] not in state["advisories"]:
             fail_validation("invalid import")
+        advisory = state["advisories"][exposure["advisory_id"]]
+        if exposure["package"] != advisory["package"]:
+            fail_validation("invalid import")
         package_name(exposure["package"]); version(exposure["version"]); day(exposure["opened_day"]); day(exposure["fix_by"])
+        if exposure["package"] not in state["releases"] or exposure["version"] not in state["releases"][exposure["package"]]:
+            fail_validation("invalid import")
+        if exposure["fix_by"] != exposure["opened_day"] + fix_offset(advisory["severity"]):
+            fail_validation("invalid import")
         if exposure["closed_day"] is not None:
             day(exposure["closed_day"])
+            if exposure["closed_day"] < exposure["opened_day"]:
+                fail_validation("invalid import")
+        pair = (exposure["deployment_id"], exposure["advisory_id"])
+        if exposure["closed_day"] is None:
+            if pair in open_pairs:
+                fail_validation("invalid import")
+            open_pairs.add(pair)
+        if pair in previous_by_pair and previous_by_pair[pair] > exposure["opened_day"]:
+            fail_validation("invalid import")
+        previous_by_pair[pair] = exposure["closed_day"] if exposure["closed_day"] is not None else exposure["opened_day"]
     for plan_day, plan in state["plans"].items():
-        if not str(plan_day).isdigit() or not isinstance(plan, dict):
+        if not str(plan_day).isdigit() or not isinstance(plan, dict) or str(plan.get("day")) != str(plan_day):
             fail_validation("invalid import")
         day(plan.get("day")); integer(plan.get("slots"), "slots", 0, 1000)
         if not isinstance(plan.get("upgrades"), list):
             fail_validation("invalid import")
+        if len(plan["upgrades"]) > plan["slots"]:
+            fail_validation("invalid import")
+        upgrade_keys = set()
+        for upgrade in plan["upgrades"]:
+            require_obj(upgrade, {"deployment_id", "package", "version"}, ("deployment_id", "package", "version"))
+            if upgrade["deployment_id"] not in state["deployments"]:
+                fail_validation("invalid import")
+            package_name(upgrade["package"]); version(upgrade["version"])
+            if upgrade["package"] not in state["releases"] or upgrade["version"] not in state["releases"][upgrade["package"]]:
+                fail_validation("invalid import")
+            key = (upgrade["deployment_id"], upgrade["package"])
+            if key in upgrade_keys:
+                fail_validation("invalid import")
+            upgrade_keys.add(key)
     for identity, records in state["idempotency"].items():
-        if not isinstance(identity, str) or not isinstance(records, dict):
+        if not isinstance(identity, str) or identity not in state["identities"] or not isinstance(records, dict):
             fail_validation("invalid import")
         for key_value, record in records.items():
-            if not KEY_RE.fullmatch(key_value) or not isinstance(record, dict) or not isinstance(record.get("fingerprint"), str) or not isinstance(record.get("status"), int) or "body" not in record:
+            if not KEY_RE.fullmatch(key_value) or not isinstance(record, dict) or not isinstance(record.get("fingerprint"), str) or not isinstance(record.get("status"), int) or not 100 <= record["status"] <= 599 or "body" not in record:
+                fail_validation("invalid import")
+            try:
+                fingerprint = json.loads(record["fingerprint"])
+            except (TypeError, json.JSONDecodeError):
+                fail_validation("invalid import")
+            if not isinstance(fingerprint, dict) or set(fingerprint) != {"body", "path"} or not isinstance(fingerprint["path"], str) or not isinstance(fingerprint["body"], dict):
                 fail_validation("invalid import")
 
 
